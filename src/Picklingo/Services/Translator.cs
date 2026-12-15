@@ -13,8 +13,10 @@ internal static class Translator
 {
     private const string BingHome = "https://cn.bing.com/translator";
     private const string BingApi = "https://cn.bing.com/ttranslatev3?isVertical=1&IID=translator.5024";
+    // 注意：必须用 Chrome 标识，不能带 "Edg/"。Bing 现在对 Edge UA 的 /ttranslatev3 请求直接回 403
+    // （空 body、不是接口故障），同一台机器同一套参数换 Chrome UA 即 200——2026-12-15 实测。
     private const string Ua =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     private static readonly HttpClient Http = CreateHttpClient();
 
@@ -41,7 +43,9 @@ internal static class Translator
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // Bing 不可用时静默降级到 MyMemory 兜底
+            // Bing 不可用时降级到 MyMemory 兜底；但必须留一行日志，否则主力接口挂掉几周都没人知道
+            // （只记异常类型/状态，不记文本内容）
+            Logging.Log($"Bing 翻译失败，降级 MyMemory：{ex.GetType().Name}：{ex.Message}");
             return await MyMemoryTranslateAsync(text, from, to, ct);
         }
     }
@@ -158,20 +162,155 @@ internal static class Translator
 
     // ---------------- MyMemory（兜底） ----------------
 
+    /// <summary>MyMemory 免费接口单次查询上限（超过会被拒绝，且错误信息还会混在 200 响应里）。</summary>
+    private const int MyMemoryMaxChunk = 500;
+
+    /// <summary>
+    /// MyMemory 兜底：单次最多 500 字符，超长文本按句子切成 ≤500 的块逐块翻译再拼接。
+    /// </summary>
     private static async Task<string> MyMemoryTranslateAsync(string text, string from, string to, CancellationToken ct)
+    {
+        if (text.Length <= MyMemoryMaxChunk)
+        {
+            return await MyMemoryTranslateChunkAsync(text, from, to, ct);
+        }
+
+        var parts = new List<string>();
+        foreach (var chunk in SplitIntoChunks(text, MyMemoryMaxChunk))
+        {
+            if (string.IsNullOrWhiteSpace(chunk))
+            {
+                continue;
+            }
+
+            string part = await MyMemoryTranslateChunkAsync(chunk, from, to, ct);
+            parts.Add(part.Trim());
+        }
+
+        // 中文译文直接拼；英文译文用空格隔开，避免句子粘在一起
+        string joined = string.Join(to == "en" ? " " : string.Empty, parts);
+        if (string.IsNullOrWhiteSpace(joined))
+        {
+            throw new InvalidOperationException("MyMemory 返回了空译文");
+        }
+
+        return joined;
+    }
+
+    /// <summary>翻译单个 ≤500 字符的块；校验 MyMemory 的响应状态与错误文案。</summary>
+    private static async Task<string> MyMemoryTranslateChunkAsync(string text, string from, string to, CancellationToken ct)
     {
         string pair = $"{MapLang(from)}|{MapLang(to)}";
         string url =
             $"https://api.mymemory.translated.net/get?q={Uri.EscapeDataString(text)}&langpair={Uri.EscapeDataString(pair)}";
         string body = await Http.GetStringAsync(url, ct);
         using var doc = JsonDocument.Parse(body);
-        string? result = doc.RootElement.GetProperty("responseData").GetProperty("translatedText").GetString();
-        if (string.IsNullOrEmpty(result))
+        var root = doc.RootElement;
+
+        // MyMemory 失败也是 HTTP 200：错误信息（如 QUERY LENGTH LIMIT EXCEEDED / MYMEMORY WARNING）
+        // 会直接出现在 responseData.translatedText 里，所以这里必须自己校验，不能当译文用。
+        if (root.TryGetProperty("responseStatus", out var status))
         {
-            throw new InvalidOperationException("MyMemory 返回了空译文");
+            bool ok = status.ValueKind switch
+            {
+                JsonValueKind.Number => status.TryGetInt32(out int code) && code == 200,
+                JsonValueKind.String => status.GetString() == "200",
+                _ => false,
+            };
+            if (!ok)
+            {
+                string detail = root.TryGetProperty("responseDetails", out var d) ? d.GetString() ?? string.Empty : string.Empty;
+                Logging.Log($"MyMemory 返回异常状态：status={status} details={detail}");
+                throw new InvalidOperationException("备用翻译源 MyMemory 暂不可用（可能今日免费额度已用完）");
+            }
+        }
+
+        string? result = root.TryGetProperty("responseData", out var rd)
+                         && rd.TryGetProperty("translatedText", out var tt)
+            ? tt.GetString()
+            : null;
+
+        if (string.IsNullOrWhiteSpace(result)
+            || result.Contains("QUERY LENGTH LIMIT EXCEEDED", StringComparison.OrdinalIgnoreCase)
+            || result.Contains("MYMEMORY WARNING", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("MyMemory 返回了空译文或错误提示");
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// 按 ≤maxLen 字符切块：优先在句末标点/换行处切（至少占块长 40%，避免切得太碎），
+    /// 其次在空白处切（英文单词边界），都不行才硬切；不会把 emoji 等代理对从中间切开。
+    /// </summary>
+    private static IEnumerable<string> SplitIntoChunks(string text, int maxLen)
+    {
+        int pos = 0;
+        while (pos < text.Length)
+        {
+            int remaining = text.Length - pos;
+            if (remaining <= maxLen)
+            {
+                yield return text[pos..];
+                yield break;
+            }
+
+            int len = maxLen;
+            if (char.IsHighSurrogate(text[pos + len - 1]))
+            {
+                len--; // 别把代理对切成两半
+            }
+
+            int minCut = Math.Max(1, (int)(len * 0.4));
+            int cut = -1;
+            for (int i = len - 1; i >= minCut; i--)
+            {
+                if (IsSentenceEnd(text, pos + i))
+                {
+                    cut = i + 1;
+                    break;
+                }
+            }
+
+            if (cut < 0)
+            {
+                for (int i = len - 1; i >= minCut; i--)
+                {
+                    if (char.IsWhiteSpace(text[pos + i]))
+                    {
+                        cut = i + 1;
+                        break;
+                    }
+                }
+            }
+
+            if (cut < 0)
+            {
+                cut = len;
+            }
+
+            yield return text.Substring(pos, cut);
+            pos += cut;
+        }
+    }
+
+    private static bool IsSentenceEnd(string text, int index)
+    {
+        char c = text[index];
+        if (c is '。' or '！' or '？' or '；' or '\n')
+        {
+            return true;
+        }
+
+        if (c is '.' or '!' or '?' or ';')
+        {
+            // 英文句号/问号后通常跟空白或已到块尾，避免把 3.14、e.g. 之类从中间切开
+            int next = index + 1;
+            return next >= text.Length || char.IsWhiteSpace(text[next]);
+        }
+
+        return false;
     }
 
     /// <summary>MyMemory 使用的语言代码与 Bing 略有差异，做最小映射。</summary>
